@@ -306,7 +306,7 @@ impl Scene {
                     }
                     glass.opacity *= alpha;
                 }
-                Draw::Clip(_) | Draw::EdgeFade(_) | Draw::EdgeFadeX(_) => {}
+                Draw::Snapshot | Draw::Clip(_) | Draw::EdgeFade(_) | Draw::EdgeFadeX(_) => {}
             }
         }
     }
@@ -510,6 +510,8 @@ enum Material {
     Selected,
     Focus,
     Panel,
+    /// A menu over a still page: clear enough to show the tiles beneath it, blurred and bent.
+    Menu,
     /// The lit rim alone, over opaque artwork such as app cards, at this strength.
     Rim(f32),
 }
@@ -531,6 +533,10 @@ impl Material {
                 let grey = mix(0.12, 0.24);
                 ([grey, grey, grey + 0.02, mix(0.55, 0.78)], 1., 1.)
             }
+            Self::Menu => {
+                let grey = mix(0.09, 0.17);
+                ([grey, grey, grey + 0.015, mix(0.34, 0.62)], 1., 1.35)
+            }
             Self::Rim(shine) => ([0.; 4], 0., shine),
         };
         Glass {
@@ -541,6 +547,7 @@ impl Material {
             lens: 0.,
             light: 0.,
             dispersion: 0.,
+            live: self == Self::Menu,
         }
     }
 }
@@ -714,8 +721,21 @@ pub fn scene_with_pill(
             _ => None,
         };
         out.controls.clear();
+        // Glass menus refract the page itself, so it stays brighter behind them.
+        let glass_menu = !out.classic
+            && matches!(
+                overlay,
+                Overlay::Options { .. } | Overlay::BackgroundOptions { .. }
+            );
+        if glass_menu {
+            out.draw.push(Draw::Snapshot);
+        }
         let start = out.draw.len();
-        out.shape(Rect::new(0., 0., 1920., 1080.), 0., c(0x080b12, 0.70));
+        out.shape(
+            Rect::new(0., 0., 1920., 1080.),
+            0.,
+            c(0x080b12, if glass_menu { 0.42 } else { 0.70 }),
+        );
         if matches!(
             overlay,
             Overlay::Options { .. } | Overlay::BackgroundOptions { .. }
@@ -958,6 +978,7 @@ fn glass_tabs(out: &mut Scene, state: &State, layout: &Navigation, segment: Rect
             // of travel while moving, and the rim splits into colour only while lifted.
             light: 0.58 + (state.nav_velocity / 2600.).clamp(-0.7, 0.7),
             dispersion: lens * lens,
+            live: false,
         },
     ));
     // Labels seen through the selection: white semibold, magnified through the lens.
@@ -3581,7 +3602,13 @@ fn options(out: &mut Scene, state: &State, assets: &Assets, id: &str, anchor: Op
     }
     let panel_start = out.draw.len();
     out.modal = Some(panel);
-    out.shadow(panel, 27.2, 120., 25., 0.47);
+    out.shadow(
+        panel,
+        27.2,
+        120.,
+        25.,
+        if out.classic { 0.47 } else { 0.38 },
+    );
     if out.classic {
         out.draw.push(Draw::RoundedGradient(
             panel,
@@ -3591,7 +3618,7 @@ fn options(out: &mut Scene, state: &State, assets: &Assets, id: &str, anchor: Op
         ));
         out.border(panel, 27.2, 1., c(0xffffff, 0.12));
     } else {
-        out.glass(panel, 27.2, Material::Panel);
+        out.glass(panel, 36., Material::Menu);
     }
     let hidden = state.preferences.hidden.iter().any(|item| item == id);
     let actions = if shortcut {
@@ -3640,24 +3667,42 @@ fn options(out: &mut Scene, state: &State, assets: &Assets, id: &str, anchor: Op
         );
         let label_style = text(20.8, 600, -0.02);
         let label_height = label_style.size * label_style.line_height;
-        let label_color = if destructive || !focused {
+        let classic = out.classic;
+        let label_color = if destructive && !focused && !classic {
+            c(0xff8a80, 1.)
+        } else if destructive || !focused {
             WHITE
         } else {
             c(0x242424, 1.)
         };
-        out.shape(
-            rect,
-            12.,
-            if destructive {
-                c(0xd63b35, if focused { 1. } else { 0.25 })
-            } else {
-                c(0xffffff, if focused { 0.96 } else { 0.10 })
-            },
-        );
+        if classic {
+            out.shape(
+                rect,
+                12.,
+                if destructive {
+                    c(0xd63b35, if focused { 1. } else { 0.25 })
+                } else {
+                    c(0xffffff, if focused { 0.96 } else { 0.10 })
+                },
+            );
+        } else if focused && destructive {
+            out.shape(rect, 24., c(0xd63b35, 0.92));
+            out.glass(rect, 24., Material::Rim(1.));
+        } else if focused {
+            // Concentric with the panel: its 36 radius less the 16 inset, a touch rounder.
+            out.glass(rect, 24., Material::Focus);
+        } else if destructive {
+            // Glass menus list plain rows; one hairline sets the destructive one apart.
+            out.shape(
+                Rect::new(rect.x + 20., rect.y - 5.3, rect.w - 40., 1.),
+                0.,
+                c(0xffffff, 0.16),
+            );
+        }
         out.text(
             label,
             Rect::new(
-                rect.x + 24.,
+                rect.x + if classic { 24. } else { 68. },
                 rect.y + (rect.h - label_height) / 2.,
                 rect.w - 88.,
                 label_height,
@@ -3687,7 +3732,11 @@ fn options(out: &mut Scene, state: &State, assets: &Assets, id: &str, anchor: Op
                 }
                 _ => "circle-minus",
             },
-            Rect::new(rect.x + rect.w - 45.6, rect.y + 22.8, 21.6, 21.6),
+            if classic {
+                Rect::new(rect.x + rect.w - 45.6, rect.y + 22.8, 21.6, 21.6)
+            } else {
+                Rect::new(rect.x + 26., rect.y + 21.6, 24., 24.)
+            },
             label_color,
         );
         out.control(target, rect, false);
