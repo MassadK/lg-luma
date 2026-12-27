@@ -98,6 +98,7 @@ pub struct Glass {
     /// Turns the light source by this many radians, so a moving lens carries its highlight.
     pub light: f32,
     /// Prismatic dispersion at the rim, 0 to 1: a spectral band, red outside to violet inside.
+    /// -1 instead halves the darkened outer edge, for large quiet surfaces.
     pub dispersion: f32,
     /// Refract the last `Draw::Snapshot` (tiles, text and all) instead of the bare wallpaper.
     pub live: bool,

@@ -253,6 +253,8 @@ pub struct Preferences {
     pub wallpaper_changed: u64,
     /// The original solid surfaces instead of Liquid Glass.
     pub classic_look: bool,
+    /// Liquid Glass as it was before live menus and the smoked top bar.
+    pub previous_glass: bool,
     /// How frosted Liquid Glass is, 0–100.
     pub frost: u8,
 }
@@ -286,12 +288,22 @@ impl Default for Preferences {
             wallpaper_gradient: true,
             wallpaper_changed: 0,
             classic_look: false,
+            previous_glass: false,
             frost: 50,
         }
     }
 }
 
 impl Preferences {
+    /// Row on the Appearance page: Liquid Glass, its previous look, or Classic.
+    pub fn look(&self) -> usize {
+        if self.classic_look {
+            2
+        } else {
+            usize::from(self.previous_glass)
+        }
+    }
+
     pub fn splash_background(&self) -> &str {
         self.splash_background
             .as_deref()

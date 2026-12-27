@@ -1466,8 +1466,7 @@ impl State {
                         Subpage::ClockFormat
                         | Subpage::TimeFormat
                         | Subpage::Temperature
-                        | Subpage::TextRendering
-                        | Subpage::Appearance,
+                        | Subpage::TextRendering,
                     ) => 2,
                     Some(Subpage::Language) => Language::ALL.len(),
                     Some(Subpage::DateFormat) => crate::model::DateFormat::ALL.len(),
@@ -2516,7 +2515,7 @@ impl State {
                     5 => return vec![Effect::Quit],
                     APPEARANCE_SETTING => {
                         self.subpage = Some(Subpage::Appearance);
-                        self.focus = Target::Choice(usize::from(self.preferences.classic_look));
+                        self.focus = Target::Choice(self.preferences.look());
                         self.scroll = 0.;
                         if !self.preferences.reduced_motion {
                             self.panel_started = Some(Instant::now());
@@ -2629,7 +2628,8 @@ impl State {
                     }
                     Some(Subpage::Appearance) => {
                         // Stay on the page so the frost slider appears or leaves in place.
-                        self.preferences.classic_look = index == 1;
+                        self.preferences.classic_look = index == 2;
+                        self.preferences.previous_glass = index == 1;
                         return vec![Effect::Save];
                     }
                     Some(Subpage::TextRendering) => {

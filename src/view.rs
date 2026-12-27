@@ -166,6 +166,8 @@ pub struct Scene {
     pub modal: Option<Rect>,
     /// The original solid surfaces instead of Liquid Glass.
     pub classic: bool,
+    /// Liquid Glass before live menus and the smoked top bar.
+    pub previous: bool,
     /// How frosted regular glass is, 0 (clear) to 1 (milky).
     pub frost: f32,
 }
@@ -176,6 +178,7 @@ impl Scene {
             controls: Vec::new(),
             modal: None,
             classic: false,
+            previous: false,
             frost: DEFAULT_FROST,
         }
     }
@@ -549,7 +552,7 @@ impl Material {
             opacity: 1.,
             lens: 0.,
             light: 0.,
-            dispersion: 0.,
+            dispersion: if self == Self::Bar { -1. } else { 0. },
             live: self == Self::Menu,
         }
     }
@@ -601,6 +604,7 @@ pub fn scene_with_pill(
 ) -> Scene {
     let mut out = Scene::new();
     out.classic = state.preferences.classic_look;
+    out.previous = !out.classic && state.preferences.previous_glass;
     out.frost = f32::from(state.preferences.frost.min(100)) / 100.;
     if let Some((previous, start)) = &state.previous_background {
         out.image(
@@ -733,6 +737,7 @@ pub fn scene_with_pill(
         out.controls.clear();
         // Glass menus refract the page itself, so it stays brighter behind them.
         let glass_menu = !out.classic
+            && !out.previous
             && matches!(
                 overlay,
                 Overlay::Options { .. } | Overlay::BackgroundOptions { .. }
@@ -839,10 +844,26 @@ fn header(
         out.shape(nav, 48., c(0x171c20, 0.72));
         out.border(nav, 48., 1., c(0xffffff, 0.07));
     } else {
-        out.shadow(nav, 48., 34., 10., 0.20);
+        if out.previous {
+            out.shadow(nav, 48., 24., 6., 0.10);
+        } else {
+            out.shadow(nav, 48., 34., 10., 0.20);
+        }
         // iOS 27 segment tracks are flat glass with only the darkened edge: no light rim, so
         // the band of track around the selected segment reads clearly.
-        out.glass(nav, 48., Material::Bar);
+        if out.previous {
+            let track = Material::Regular.glass(out.frost);
+            out.draw.push(Draw::Glass(
+                nav,
+                48.,
+                Glass {
+                    shine: 0.12,
+                    ..track
+                },
+            ));
+        } else {
+            out.glass(nav, 48., Material::Bar);
+        }
     }
     let pill = Rect::new(pill_x, 52.3, pill_width, 49.);
     if !out.classic {
@@ -891,7 +912,11 @@ fn header(
         );
         out.control(Target::Nav(index), rect, false);
     }
-    let button_size = if out.classic { 60. } else { nav.h };
+    let button_size = if out.classic || out.previous {
+        60.
+    } else {
+        nav.h
+    };
     let rect = Rect::new(
         1836. - button_size,
         nav.y + (nav.h - button_size) / 2.,
@@ -899,7 +924,7 @@ fn header(
         button_size,
     );
     let focused = state.focus == Target::TvSettings;
-    if out.classic || focused {
+    if out.classic || out.previous || focused {
         out.pill(rect, focused, false);
     } else {
         out.shadow(rect, rect.h / 2., 34., 10., 0.20);
@@ -944,7 +969,7 @@ fn glass_tabs(out: &mut Scene, state: &State, layout: &Navigation, segment: Rect
             language.t(key),
             label(index),
             text(20.8, 550, -0.02),
-            c(0xffffff, 0.70),
+            c(0xffffff, if out.previous { 0.55 } else { 0.70 }),
             true,
         );
     }
@@ -2710,7 +2735,12 @@ fn settings_content(out: &mut Scene, state: &State, assets: &Assets) {
                 (
                     language.t("liquidGlass"),
                     Some(language.t("liquidGlassDescription")),
-                    !state.preferences.classic_look,
+                    state.preferences.look() == 0,
+                ),
+                (
+                    language.t("previousGlass"),
+                    Some(language.t("previousGlassDescription")),
+                    state.preferences.look() == 1,
                 ),
                 (
                     language.t("classicLook"),
@@ -2763,35 +2793,33 @@ fn settings_content(out: &mut Scene, state: &State, assets: &Assets) {
     }
     match state.section {
         0 => {
-            for (position, (index, key, icon, value, chevron)) in [
-                (0, "appNames", "type", None, true),
-                (1, "clock", "clock", None, true),
-                (4, "language", "language", Some(language.name()), true),
-                (
-                    2,
-                    "reducedMotion",
-                    "motion",
-                    Some(if state.preferences.reduced_motion {
-                        language.t("stateOn")
-                    } else {
-                        language.t("stateOff")
-                    }),
-                    false,
-                ),
-                (
-                    APPEARANCE_SETTING,
-                    "appearance",
-                    "sparkles",
-                    Some(if state.preferences.classic_look {
-                        language.t("classicLook")
-                    } else {
-                        language.t("liquidGlass")
-                    }),
-                    true,
-                ),
-            ]
-            .into_iter()
-            .enumerate()
+            for (position, (index, key, icon, value, chevron)) in
+                [
+                    (0, "appNames", "type", None, true),
+                    (1, "clock", "clock", None, true),
+                    (4, "language", "language", Some(language.name()), true),
+                    (
+                        2,
+                        "reducedMotion",
+                        "motion",
+                        Some(if state.preferences.reduced_motion {
+                            language.t("stateOn")
+                        } else {
+                            language.t("stateOff")
+                        }),
+                        false,
+                    ),
+                    (
+                        APPEARANCE_SETTING,
+                        "appearance",
+                        "sparkles",
+                        Some(language.t(["liquidGlass", "previousGlass", "classicLook"]
+                            [state.preferences.look()])),
+                        true,
+                    ),
+                ]
+                .into_iter()
+                .enumerate()
             {
                 row(
                     out,
@@ -3689,7 +3717,11 @@ fn options(out: &mut Scene, state: &State, assets: &Assets, id: &str, anchor: Op
         27.2,
         120.,
         25.,
-        if out.classic { 0.47 } else { 0.38 },
+        if out.classic || out.previous {
+            0.47
+        } else {
+            0.38
+        },
     );
     if out.classic {
         out.draw.push(Draw::RoundedGradient(
@@ -3700,7 +3732,11 @@ fn options(out: &mut Scene, state: &State, assets: &Assets, id: &str, anchor: Op
         ));
         out.border(panel, 27.2, 1., c(0xffffff, 0.12));
     } else {
-        out.glass(panel, 36., Material::Menu);
+        if out.previous {
+            out.glass(panel, 27.2, Material::Panel);
+        } else {
+            out.glass(panel, 36., Material::Menu);
+        }
     }
     let hidden = state.preferences.hidden.iter().any(|item| item == id);
     let actions = if shortcut {
@@ -3752,7 +3788,7 @@ fn options(out: &mut Scene, state: &State, assets: &Assets, id: &str, anchor: Op
         );
         let label_style = text(20.8, 600, -0.02);
         let label_height = label_style.size * label_style.line_height;
-        let classic = out.classic;
+        let classic = out.classic || out.previous;
         let label_color = if destructive && !focused && !classic {
             c(0xff8a80, 1.)
         } else if destructive || !focused {

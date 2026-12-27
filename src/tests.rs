@@ -3307,14 +3307,19 @@ fn appearance_toggles_classic_surfaces_and_frost_slider_steps_in_tens() {
     state.direction(Direction::Left, &controls(&state));
     assert_eq!(state.focus, Target::Choice(0));
     // Classic restores the solid surfaces and hides the slider.
+    // The previous glass keeps the slider, but its menus show the wallpaper alone.
     state.focus = Target::Choice(1);
+    assert_eq!(state.activate(), vec![Effect::Save]);
+    assert!(state.preferences.previous_glass && !state.preferences.classic_look);
+    assert!(glass(&scene(&state)) > 0);
+    state.focus = Target::Choice(2);
     assert_eq!(state.activate(), vec![Effect::Save]);
     assert!(state.preferences.classic_look);
     let classic = scene(&state);
     assert_eq!(glass(&classic), 0);
     assert!(!classic.controls.iter().any(|c| c.target == Target::Frost));
     state.direction(Direction::Right, &controls(&state));
-    assert_eq!(state.focus, Target::Choice(1));
+    assert_eq!(state.focus, Target::Choice(2));
     state.back();
     assert_eq!(state.focus, Target::Setting(APPEARANCE_SETTING));
 }
