@@ -21,7 +21,7 @@ pub struct Tracker {
 impl Tracker {
     /// Records the scene about to be drawn.
     pub fn push(&mut self, commands: &[Draw]) {
-        let damage = if self.previous.is_empty() {
+        let damage = if self.previous.is_empty() || refreezes(&self.previous, commands) {
             None
         } else {
             diff(&self.previous, commands)
@@ -50,6 +50,23 @@ impl Tracker {
         self.previous.clear();
         self.history.clear();
     }
+}
+
+/// Whether live glass needs a new copy of the page beneath it: then all of it is redrawn.
+fn refreezes(old: &[Draw], new: &[Draw]) -> bool {
+    let snapshot = |commands: &[Draw]| {
+        commands
+            .iter()
+            .position(|command| matches!(command, Draw::Snapshot))
+    };
+    let Some(index) = snapshot(new) else {
+        return false;
+    };
+    snapshot(old) != Some(index) || !same_all(&old[..index], &new[..index])
+}
+
+pub fn same_all(a: &[Draw], b: &[Draw]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b))
 }
 
 fn diff(old: &[Draw], new: &[Draw]) -> Damage {
@@ -84,7 +101,8 @@ pub fn bounds(command: &Draw) -> Option<Rect> {
         | Draw::RoundedGradient(rect, ..)
         | Draw::Image(_, rect, ..)
         | Draw::TintedImage(_, rect, ..)
-        | Draw::AppImage(_, rect, ..) => Some(rect.inset(-1.)),
+        | Draw::AppImage(_, rect, ..)
+        | Draw::Glass(rect, ..) => Some(rect.inset(-1.)),
         Draw::Shadow(rect, _, blur, _) => Some(rect.inset(-blur - 1.)),
         // Glyphs may extend past their layout box: redraw the full width of the line.
         Draw::Text(_, rect, style, ..) => Some(Rect::new(
@@ -93,6 +111,7 @@ pub fn bounds(command: &Draw) -> Option<Rect> {
             1920.,
             rect.h + 2. * style.size,
         )),
+        Draw::Snapshot => Some(Rect::default()),
         Draw::Clip(_) | Draw::EdgeFade(_) | Draw::EdgeFadeX(_) => None,
     }
 }
@@ -129,6 +148,8 @@ fn same(a: &Draw, b: &Draw) -> bool {
         (Draw::AppImage(i1, r1, a1, t1), Draw::AppImage(i2, r2, a2, t2)) => {
             Arc::ptr_eq(i1, i2) && rect(r1, r2) && a1 == a2 && t1 == t2
         }
+        (Draw::Glass(r1, a1, g1), Draw::Glass(r2, a2, g2)) => rect(r1, r2) && a1 == a2 && g1 == g2,
+        (Draw::Snapshot, Draw::Snapshot) => true,
         (Draw::Clip(c1), Draw::Clip(c2)) => match (c1, c2) {
             (Some(r1), Some(r2)) => rect(r1, r2),
             (None, None) => true,

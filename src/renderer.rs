@@ -73,6 +73,35 @@ pub enum Draw {
     EdgeFade(Option<[f32; 4]>),
     /// Horizontal counterpart: [left fade-in start, end, right fade-out start, end].
     EdgeFadeX(Option<[f32; 4]>),
+    /// Liquid Glass: the wallpaper behind the shape, blurred, refracted through a rounded
+    /// lens rim, saturated, tinted and lit by a specular edge.
+    Glass(Rect, f32, Glass),
+    /// Freezes everything drawn so far as the backdrop for `Glass::live` surfaces. Taken only
+    /// when what lies beneath changes, so a menu over a still page costs one copy and blur.
+    Snapshot,
+}
+
+/// Parameters of the Liquid Glass material.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Glass {
+    /// Colour mixed over the refracted backdrop; alpha is the mix amount.
+    pub tint: Color,
+    /// 1 draws the full material; 0 only its lit rim, as an overlay for opaque artwork.
+    pub body: f32,
+    /// Specular rim strength.
+    pub shine: f32,
+    /// Overall opacity, for fades.
+    pub opacity: f32,
+    /// 0 for a resting surface, 1 for a lifted lens: stronger refraction, magnification
+    /// and dispersion, as the iOS 26 tab selection shows while it moves.
+    pub lens: f32,
+    /// Turns the light source by this many radians, so a moving lens carries its highlight.
+    pub light: f32,
+    /// Prismatic dispersion at the rim, 0 to 1: a spectral band, red outside to violet inside.
+    /// -1 instead halves the darkened outer edge, for large quiet surfaces.
+    pub dispersion: f32,
+    /// Refract the last `Draw::Snapshot` (tiles, text and all) instead of the bare wallpaper.
+    pub live: bool,
 }
 
 struct Texture {
@@ -190,6 +219,7 @@ enum BatchKind {
         start: usize,
         count: usize,
         backdrop: Option<[[u8; 3]; 2]>,
+        glass: Option<[f32; 6]>,
     },
     Vector {
         path: String,
@@ -201,6 +231,8 @@ enum BatchKind {
         origin: [f32; 2],
         tint: Color,
     },
+    /// Index of the `Draw::Snapshot` command: everything before it is the frozen page.
+    Snapshot(usize),
 }
 
 struct Batch {
@@ -209,6 +241,31 @@ struct Batch {
     // [top fade-in, top end, bottom start, bottom fade-out, left ×2, right ×2]; 0 = off.
     fade: Option<[f32; 8]>,
 }
+
+struct GlassBackdrop {
+    source: String,
+    blurred: image::RgbaImage,
+    fold: Option<Vec<[f32; 6]>>,
+    texture: Texture,
+}
+
+/// The frozen page behind live glass: a screen copy, and two small textures blurred in turn.
+struct Frozen {
+    screen: Texture,
+    small: [Texture; 2],
+    framebuffers: [GLuint; 2],
+    /// The page and drawable size it shows.
+    page: Vec<Draw>,
+    size: [u32; 2],
+}
+impl Drop for Frozen {
+    fn drop(&mut self) {
+        unsafe { gl::DeleteFramebuffers(2, self.framebuffers.as_ptr()) };
+    }
+}
+
+const GLASS_BACKDROP: [u32; 2] = [480, 270];
+const GLASS_BLUR_SIGMA: f32 = 5.;
 
 fn full_screen(rect: &Rect) -> bool {
     rect.x <= 0. && rect.y <= 0. && rect.x + rect.w >= 1920. && rect.y + rect.h >= 1080.
@@ -297,6 +354,8 @@ fn profile_skip(command: &Draw) -> bool {
         Draw::Shape(..) => "shape",
         Draw::RoundedGradient(..) => "gradient",
         Draw::Shadow(..) => "shadow",
+        Draw::Glass(..) => "glass",
+        Draw::Snapshot => "snapshot",
         Draw::Text(..) => "text",
         Draw::Clip(_) | Draw::EdgeFade(_) | Draw::EdgeFadeX(_) => return false,
     };
@@ -347,6 +406,18 @@ pub struct Renderer {
     fade: Option<[f32; 8]>,
     frame: u64,
     stats: RenderStats,
+    /// Wallpaper the glass refracts this frame, and its scrims as p * m + k at top and bottom.
+    glass_source: Option<String>,
+    /// Scrims over the wallpaper as p * m + k per backdrop row, None when there are none.
+    glass_fold: Option<Vec<[f32; 6]>>,
+    /// Pre-blurred, downscaled copy of `glass_source`, and the folded texture last uploaded.
+    glass_backdrop: Option<GlassBackdrop>,
+    glass_fallback: Texture,
+    blur_program: GLuint,
+    blur_buffer: GLuint,
+    frozen: Option<Frozen>,
+    /// Set once if the driver refuses the screen copy; live glass then shows the wallpaper.
+    frozen_unsupported: bool,
     pub info: GraphicsInfo,
 }
 
@@ -411,8 +482,8 @@ impl Renderer {
             }
         };
         let text_program = match link(
-            &(vertex_prefix + include_str!("shaders/text.vert")),
-            &(fragment_prefix + include_str!("shaders/vector.frag")),
+            &(vertex_prefix.clone() + include_str!("shaders/text.vert")),
+            &(fragment_prefix.clone() + include_str!("shaders/vector.frag")),
             &[c"a_position", c"a_offset", c"a_origin", c"a_coverage"],
         ) {
             Ok(program) => program,
@@ -424,7 +495,16 @@ impl Renderer {
                 return Err(error);
             }
         };
+        // Only live glass needs this one: without it, menus refract the wallpaper instead.
+        let blur_program = link(
+            &(vertex_prefix + include_str!("shaders/blur.vert")),
+            &(fragment_prefix + include_str!("shaders/blur.frag")),
+            &[c"a_position"],
+        )
+        .inspect_err(|error| eprintln!("Luma live glass is off: {error}"))
+        .unwrap_or(0);
         let mut buffer = 0;
+        let mut blur_buffer = 0;
         let mut vao = 0;
         unsafe {
             if !gles {
@@ -432,6 +512,15 @@ impl Renderer {
                 gl::BindVertexArray(vao);
             }
             gl::GenBuffers(1, &mut buffer);
+            gl::GenBuffers(1, &mut blur_buffer);
+            gl::BindBuffer(gl::ARRAY_BUFFER, blur_buffer);
+            let triangle: [f32; 6] = [-1., -1., 3., -1., -1., 3.];
+            gl::BufferData(
+                gl::ARRAY_BUFFER,
+                size_of_val(&triangle) as isize,
+                triangle.as_ptr().cast(),
+                gl::STATIC_DRAW,
+            );
             gl::Enable(gl::BLEND);
             // Preserve an opaque destination alpha. Using BlendFunc for both
             // channels makes translucent UI darken again in PNG/window compositing.
@@ -445,6 +534,7 @@ impl Renderer {
             gl::PixelStorei(gl::UNPACK_ALIGNMENT, 1);
         }
         let white = texture(1, 1, &[255; 4]);
+        let glass_fallback = texture(1, 1, &[34, 38, 44, 255]);
         Ok(Self {
             program,
             vector_program,
@@ -467,6 +557,14 @@ impl Renderer {
             fade: None,
             frame: 0,
             stats: RenderStats::new(Size::HD),
+            glass_source: None,
+            glass_fold: None,
+            glass_backdrop: None,
+            glass_fallback,
+            blur_program,
+            blur_buffer,
+            frozen: None,
+            frozen_unsupported: blur_program == 0,
             info: GraphicsInfo {
                 vendor: gl_string(gl::VENDOR),
                 renderer: gl_string(gl::RENDERER),
@@ -611,7 +709,7 @@ impl Renderer {
                 border,
             ]);
         }
-        self.paint_batch(start, 6, texture, backdrop);
+        self.paint_batch(start, 6, texture, backdrop, None);
     }
 
     /// Appends `count` paint vertices from `start`, merged into the previous batch when it uses
@@ -622,6 +720,7 @@ impl Renderer {
         count: usize,
         texture: GLuint,
         backdrop: Option<[[u8; 3]; 2]>,
+        glass: Option<[f32; 6]>,
     ) {
         if let Some(batch) = self.batches.last_mut() {
             let same_clip = match (batch.clip, self.clip) {
@@ -635,10 +734,12 @@ impl Renderer {
                     texture: previous,
                     count: batch_count,
                     backdrop: previous_backdrop,
+                    glass: previous_glass,
                     ..
                 } = &mut batch.kind
                 && *previous == texture
                 && *previous_backdrop == backdrop
+                && *previous_glass == glass
             {
                 *batch_count += count;
                 return;
@@ -650,6 +751,7 @@ impl Renderer {
                 start,
                 count,
                 backdrop,
+                glass,
             },
             clip: self.clip,
             fade: self.fade,
@@ -672,6 +774,15 @@ impl Renderer {
             }
             (m, k)
         };
+        let rows = GLASS_BACKDROP[1];
+        self.glass_fold = Some(
+            (0..rows)
+                .map(|row| {
+                    let (m, k) = fold((row as f32 + 0.5) / rows as f32);
+                    [m[0], m[1], m[2], k[0], k[1], k[2]]
+                })
+                .collect(),
+        );
         let start = self.vertices.len() / 14;
         for strip in 0..STRIPS {
             let rows = [
@@ -700,7 +811,7 @@ impl Renderer {
                 ]);
             }
         }
-        self.paint_batch(start, STRIPS * 6, texture, None);
+        self.paint_batch(start, STRIPS * 6, texture, None, None);
     }
 
     fn text(&mut self, text: &str, rect: Rect, style: TextStyle, color: Color, centered: bool) {
@@ -1028,6 +1139,237 @@ impl Renderer {
         }
     }
 
+    /// The blurred wallpaper the glass refracts, with this frame's scrims folded into each row.
+    /// The blur is redone only for a new wallpaper; scrim changes re-fold the small copy.
+    fn glass_texture(&mut self) -> GLuint {
+        let Some(source) = self.glass_source.clone() else {
+            return self.glass_fallback.id;
+        };
+        let started = Instant::now();
+        if self
+            .glass_backdrop
+            .as_ref()
+            .is_none_or(|b| b.source != source)
+        {
+            let Ok(image) = image::open(&source) else {
+                return self.glass_fallback.id;
+            };
+            // A small copy blurred on the CPU once: the shader then needs one bilinear tap per
+            // channel instead of a multi-pass blur every frame.
+            let small = image::imageops::resize(
+                &image.into_rgba8(),
+                GLASS_BACKDROP[0],
+                GLASS_BACKDROP[1],
+                image::imageops::FilterType::Triangle,
+            );
+            let blurred = image::imageops::blur(&small, GLASS_BLUR_SIGMA);
+            let texture = texture(blurred.width(), blurred.height(), &[]);
+            self.glass_backdrop = Some(GlassBackdrop {
+                source,
+                blurred,
+                fold: Some(Vec::new()),
+                texture,
+            });
+        }
+        let backdrop = self.glass_backdrop.as_mut().expect("backdrop loaded above");
+        if backdrop.fold != self.glass_fold {
+            let mut pixels = backdrop.blurred.clone();
+            if let Some(rows) = &self.glass_fold {
+                for (y, row) in pixels.rows_mut().enumerate() {
+                    let f = rows[y.min(rows.len() - 1)];
+                    for pixel in row {
+                        for i in 0..3 {
+                            let value = f32::from(pixel[i]) * f[i] + f[i + 3] * 255.;
+                            pixel[i] = value.round().clamp(0., 255.) as u8;
+                        }
+                    }
+                }
+            }
+            unsafe {
+                gl::BindTexture(gl::TEXTURE_2D, backdrop.texture.id);
+                gl::TexImage2D(
+                    gl::TEXTURE_2D,
+                    0,
+                    gl::RGBA as i32,
+                    pixels.width() as i32,
+                    pixels.height() as i32,
+                    0,
+                    gl::RGBA,
+                    gl::UNSIGNED_BYTE,
+                    pixels.as_raw().as_ptr().cast(),
+                );
+            }
+            backdrop.fold = self.glass_fold.clone();
+            self.stats.image_load_ms += started.elapsed().as_secs_f64() * 1000.;
+        }
+        backdrop.texture.id
+    }
+
+    fn frozen_texture(&self) -> Option<GLuint> {
+        (!self.frozen_unsupported)
+            .then(|| self.frozen.as_ref().map(|frozen| frozen.small[0].id))
+            .flatten()
+    }
+
+    /// Textures for the frozen page, made when a menu first opens at this drawable size.
+    fn reserve_frozen(&mut self, width: u32, height: u32) {
+        if self.frozen_unsupported
+            || self
+                .frozen
+                .as_ref()
+                .is_some_and(|frozen| frozen.size == [width, height])
+        {
+            return;
+        }
+        let [w, h] = GLASS_BACKDROP;
+        let small = [texture(w, h, &[]), texture(w, h, &[])];
+        let mut framebuffers = [0; 2];
+        let mut previous = 0;
+        let mut complete = true;
+        unsafe {
+            gl::GetIntegerv(gl::FRAMEBUFFER_BINDING, &mut previous);
+            gl::GenFramebuffers(2, framebuffers.as_mut_ptr());
+            for (framebuffer, texture) in framebuffers.iter().zip(&small) {
+                gl::BindFramebuffer(gl::FRAMEBUFFER, *framebuffer);
+                gl::FramebufferTexture2D(
+                    gl::FRAMEBUFFER,
+                    gl::COLOR_ATTACHMENT0,
+                    gl::TEXTURE_2D,
+                    texture.id,
+                    0,
+                );
+                complete &= gl::CheckFramebufferStatus(gl::FRAMEBUFFER) == gl::FRAMEBUFFER_COMPLETE;
+            }
+            gl::BindFramebuffer(gl::FRAMEBUFFER, previous as u32);
+        }
+        self.frozen_unsupported = !complete;
+        self.frozen = Some(Frozen {
+            screen: texture(width, height, &[]),
+            small,
+            framebuffers,
+            page: Vec::new(),
+            size: [width, height],
+        });
+    }
+
+    /// Copies what is on screen so far and blurs it at a quarter of the resolution.
+    fn freeze(&mut self, page: &[Draw]) {
+        let Some(frozen) = self.frozen.as_mut() else {
+            return;
+        };
+        let [width, height] = frozen.size;
+        let Viewport {
+            x,
+            y,
+            width: vw,
+            height: vh,
+            ..
+        } = self.stats.viewport;
+        let [w, h] = GLASS_BACKDROP;
+        unsafe {
+            let mut target = 0;
+            gl::GetIntegerv(gl::FRAMEBUFFER_BINDING, &mut target);
+            while gl::GetError() != gl::NO_ERROR {}
+            gl::Disable(gl::SCISSOR_TEST);
+            gl::Disable(gl::BLEND);
+            gl::BindTexture(gl::TEXTURE_2D, frozen.screen.id);
+            // The TV's window surface may lack alpha; an RGB copy is valid from either kind.
+            gl::CopyTexImage2D(gl::TEXTURE_2D, 0, gl::RGB, x, y, vw, vh, 0);
+            if gl::GetError() == gl::NO_ERROR {
+                gl::UseProgram(self.blur_program);
+                gl::Uniform1i(
+                    gl::GetUniformLocation(self.blur_program, c"u_texture".as_ptr()),
+                    0,
+                );
+                gl::BindBuffer(gl::ARRAY_BUFFER, self.blur_buffer);
+                for index in 1..5 {
+                    gl::DisableVertexAttribArray(index);
+                }
+                gl::EnableVertexAttribArray(0);
+                gl::VertexAttribPointer(0, 2, gl::FLOAT, gl::FALSE, 0, std::ptr::null());
+                gl::Viewport(0, 0, w as i32, h as i32);
+                let (dx, dy) = (1. / w as f32, 1. / h as f32);
+                let shrink = [dx / 4., dy / 4., 0., 0.];
+                let along = [[dx, 0., 0., 1.], [0., dy, 0., 1.]];
+                for (source, into, pass) in [
+                    (frozen.screen.id, 0, shrink),
+                    (frozen.small[0].id, 1, along[0]),
+                    (frozen.small[1].id, 0, along[1]),
+                    (frozen.small[0].id, 1, along[0]),
+                    (frozen.small[1].id, 0, along[1]),
+                ] {
+                    gl::BindFramebuffer(gl::FRAMEBUFFER, frozen.framebuffers[into]);
+                    gl::BindTexture(gl::TEXTURE_2D, source);
+                    gl::Uniform4f(
+                        gl::GetUniformLocation(self.blur_program, c"u_pass".as_ptr()),
+                        pass[0],
+                        pass[1],
+                        pass[2],
+                        pass[3],
+                    );
+                    gl::DrawArrays(gl::TRIANGLES, 0, 3);
+                }
+                frozen.page = page.to_vec();
+            } else {
+                eprintln!("Luma live glass is off: the screen copy failed");
+                self.frozen_unsupported = true;
+            }
+            gl::BindFramebuffer(gl::FRAMEBUFFER, target as u32);
+            gl::Enable(gl::BLEND);
+            gl::Viewport(x, y, vw, vh);
+        }
+        debug_assert!(width > 0 && height > 0);
+    }
+
+    fn glass(&mut self, rect: Rect, radius: f32, glass: Glass) {
+        if rect.w <= 0. || rect.h <= 0. || glass.opacity <= 0. {
+            return;
+        }
+        let texture = if glass.live && self.frozen_texture().is_some() {
+            self.frozen_texture().unwrap_or(0)
+        } else if glass.body > 0. {
+            self.glass_texture()
+        } else {
+            self.white.id
+        };
+        let rect = self.snap(rect);
+        let start = self.vertices.len() / 14;
+        let radius = radius.max(0.5).min(rect.w.min(rect.h) / 2.);
+        for (x, y) in [(0., 0.), (1., 0.), (0., 1.), (0., 1.), (1., 0.), (1., 1.)] {
+            let (px, py) = (rect.x + x * rect.w, rect.y + y * rect.h);
+            self.vertices.extend_from_slice(&[
+                px,
+                py,
+                px / 1920.,
+                py / 1080.,
+                glass.tint[0],
+                glass.tint[1],
+                glass.tint[2],
+                glass.tint[3],
+                (x - 0.5) * rect.w,
+                (y - 0.5) * rect.h,
+                rect.w / 2.,
+                rect.h / 2.,
+                radius,
+                0.,
+            ]);
+        }
+        self.paint_batch(
+            start,
+            6,
+            texture,
+            None,
+            Some([
+                glass.body,
+                glass.shine,
+                glass.opacity,
+                glass.lens,
+                glass.light,
+                glass.dispersion,
+            ]),
+        );
+    }
+
     /// Edges on whole drawable pixels. The TV scales its 1080p graphics plane up 2x, which
     /// turns a half-covered edge pixel into a soft 2-pixel band; whole pixels stay crisp.
     /// LUMA_SNAP=0 keeps logical positions (for comparison).
@@ -1200,12 +1542,19 @@ impl Renderer {
         self.batches.clear();
         self.clip = None;
         self.fade = None;
+        self.glass_source = None;
+        self.glass_fold = None;
         let mut index = 0;
         while index < commands.len() {
             let command = &commands[index];
             index += 1;
             if profile_skip(command) {
                 continue;
+            }
+            if let Some(path) = plain_wallpaper(command)
+                && self.glass_source.is_none()
+            {
+                self.glass_source = Some(path.to_owned());
             }
             if let Some(path) = plain_wallpaper(command)
                 && self.clip.is_none()
@@ -1230,6 +1579,7 @@ impl Renderer {
             }
             // Outside the damage the scissor would discard it anyway; skip its layout too.
             if let (Some(area), Some(bounds)) = (area, crate::damage::bounds(command))
+                && !matches!(command, Draw::Snapshot)
                 && !crate::damage::intersects(area, bounds)
             {
                 continue;
@@ -1271,6 +1621,17 @@ impl Renderer {
                 }
                 Draw::AppImage(image, rect, radius, tint) => {
                     self.app_image(image, *rect, *radius, *tint)
+                }
+                Draw::Glass(rect, radius, glass) => self.glass(*rect, *radius, *glass),
+                Draw::Snapshot => {
+                    self.reserve_frozen(width, height);
+                    if self.frozen_texture().is_some() {
+                        self.batches.push(Batch {
+                            kind: BatchKind::Snapshot(index - 1),
+                            clip: None,
+                            fade: None,
+                        });
+                    }
                 }
                 Draw::Clip(clip) => self.clip = *clip,
                 Draw::EdgeFade(fade) => self.set_fade(0, *fade),
@@ -1334,7 +1695,8 @@ impl Renderer {
             gl::ActiveTexture(gl::TEXTURE0);
             let mut paint_bound = false;
             let mut current_fade = None;
-            for batch in &self.batches {
+            let batches = std::mem::take(&mut self.batches);
+            for batch in &batches {
                 if current_fade != Some(batch.fade) {
                     // The same cheap alpha mask applies to shapes, textures,
                     // icons and text; the unmasked wallpaper remains beneath.
@@ -1372,11 +1734,27 @@ impl Renderer {
                     (a, b) => a.or(b),
                 });
                 match &batch.kind {
+                    BatchKind::Snapshot(index) => {
+                        // A changed page always redraws in full (see damage::Tracker), so the
+                        // copy never catches a menu left over in an old back buffer.
+                        let page = &commands[..*index];
+                        if damage.is_none()
+                            && self
+                                .frozen
+                                .as_ref()
+                                .is_some_and(|frozen| !crate::damage::same_all(&frozen.page, page))
+                        {
+                            self.freeze(page);
+                            current_fade = None;
+                            paint_bound = false;
+                        }
+                    }
                     BatchKind::Paint {
                         texture,
                         start,
                         count,
                         backdrop,
+                        glass,
                     } => {
                         if !paint_bound {
                             gl::UseProgram(self.program);
@@ -1400,6 +1778,20 @@ impl Renderer {
                         gl::Uniform1i(
                             gl::GetUniformLocation(self.program, c"u_app".as_ptr()),
                             i32::from(backdrop.is_some()),
+                        );
+                        let [body, shine, opacity, lens, light, dispersion] =
+                            glass.unwrap_or([-1., 0., 0., 0., 0., 0.]);
+                        gl::Uniform2f(
+                            gl::GetUniformLocation(self.program, c"u_glass_fx".as_ptr()),
+                            light,
+                            dispersion,
+                        );
+                        gl::Uniform4f(
+                            gl::GetUniformLocation(self.program, c"u_glass".as_ptr()),
+                            body,
+                            shine,
+                            opacity,
+                            lens,
                         );
                         if let Some(stops) = backdrop {
                             for (name, rgb) in
@@ -1446,6 +1838,7 @@ impl Renderer {
                 }
             }
             gl::Disable(gl::SCISSOR_TEST);
+            self.batches = batches;
         }
         // Keep the current scene, evict old full-resolution wallpapers before memory grows.
         let mut bytes: usize = self
