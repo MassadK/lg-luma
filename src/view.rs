@@ -3731,12 +3731,10 @@ fn options(out: &mut Scene, state: &State, assets: &Assets, id: &str, anchor: Op
             c(0x24282d, 0.988),
         ));
         out.border(panel, 27.2, 1., c(0xffffff, 0.12));
+    } else if out.previous {
+        out.glass(panel, 27.2, Material::Panel);
     } else {
-        if out.previous {
-            out.glass(panel, 27.2, Material::Panel);
-        } else {
-            out.glass(panel, 36., Material::Menu);
-        }
+        out.glass(panel, 36., Material::Menu);
     }
     let hidden = state.preferences.hidden.iter().any(|item| item == id);
     let actions = if shortcut {
