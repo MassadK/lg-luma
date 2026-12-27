@@ -6,6 +6,7 @@ use crate::model::{
 use crate::text_rendering::TextRendering;
 use crate::weather::{self, Unit};
 use serde::Serialize;
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 pub const WIDGETS_SECTION: usize = 2;
@@ -37,6 +38,13 @@ pub fn unix_now() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+/// Where arranging the favorites began, to return there.
+#[derive(Clone, Copy, Debug)]
+pub struct Arranging {
+    page: Page,
+    scroll: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
@@ -90,6 +98,9 @@ pub enum Target {
     Retry,
     DismissNotice,
     Option(usize),
+    /// Options menu: opens the favorites row with this app picked up.
+    ArrangeFavorites,
+    ArrangeDone,
     OpenApp,
     ConfirmDelete,
     CancelDelete,
@@ -229,6 +240,10 @@ pub struct State {
     pub home_scroll: f32,
     pub overlay: Option<Overlay>,
     pub moving: Option<String>,
+    /// Arranging the favorites row: apps are picked up and placed one after another until Done.
+    pub arranging: Option<Arranging>,
+    /// Tiles still gliding to a new slot: how far each is drawn from it, in logical pixels.
+    pub slides: HashMap<String, f32>,
     pub loading: bool,
     /// Set by Refresh apps: the next inventory also reloads every app icon.
     pub reload_artwork: bool,
@@ -285,6 +300,8 @@ impl State {
             home_scroll: 0.,
             overlay: None,
             moving: None,
+            arranging: None,
+            slides: HashMap::new(),
             loading: false,
             reload_artwork: false,
             launching: false,
@@ -490,6 +507,8 @@ impl State {
         self.filter = 0;
         self.overlay = None;
         self.moving = None;
+        self.arranging = None;
+        self.slides.clear();
         self.subpage = None;
         self.panel_started = None;
         self.dirty = true;
@@ -640,7 +659,7 @@ impl State {
         if !self.pointer
             || self.page != Page::Home
             || self.overlay.is_some()
-            || self.moving.is_some()
+            || (self.moving.is_some() && self.arranging.is_none())
             || self.recents_open()
         {
             return false;
@@ -670,6 +689,195 @@ impl State {
         let before = self.home_scroll;
         self.scroll_favorites(depth.signum() * speed * dt);
         self.home_scroll != before
+    }
+
+    pub fn rearranging(&self) -> bool {
+        self.moving.is_some() || self.arranging.is_some()
+    }
+
+    /// The favorites shown on Home, left to right.
+    pub fn favorite_order(&self) -> Vec<String> {
+        let mut ids = self.preferences.favorites(&self.inventory.apps);
+        ids.retain(|id| {
+            !self.preferences.hidden.contains(id)
+                && self.inventory.apps.iter().any(|app| &app.id == id)
+        });
+        ids
+    }
+
+    pub fn can_arrange(&self, id: &str) -> bool {
+        let order = self.favorite_order();
+        order.len() > 1 && order.iter().any(|item| item == id)
+    }
+
+    /// Shows the favorites row with `id` picked up. Done or Back returns to where it began.
+    pub fn arrange(&mut self, id: String) {
+        if !self.can_arrange(&id) {
+            return;
+        }
+        self.overlay = None;
+        self.panel_started = None;
+        self.pressed = None;
+        self.notice = None;
+        self.arranging = Some(Arranging {
+            page: self.page,
+            scroll: self.scroll,
+        });
+        self.page = Page::Home;
+        self.scroll = 0.;
+        self.pointer = false;
+        self.focus = Target::App(id.clone());
+        self.reveal_favorite(&id);
+        self.slides.clear();
+        self.moving = Some(id);
+        self.dirty = true;
+    }
+
+    fn finish_arranging(&mut self) {
+        let Some(began) = self.arranging.take() else {
+            return;
+        };
+        let last = self.moving.take();
+        self.slides.clear();
+        if self.focus == Target::ArrangeDone {
+            self.focus = last.map_or_else(|| self.first_content(), Target::App);
+        }
+        self.page = began.page;
+        self.scroll = began.scroll;
+        self.pointer = false;
+        self.reconcile_focus();
+        self.dirty = true;
+    }
+
+    /// Moves a favorite to a slot in the visible row; hidden or missing ones keep their places.
+    fn place_favorite(&mut self, id: &str, slot: usize) -> bool {
+        let before = self.favorite_order();
+        let Some(from) = before.iter().position(|item| item == id) else {
+            return false;
+        };
+        let slot = slot.min(before.len() - 1);
+        if slot == from {
+            return false;
+        }
+        let mut after = before.clone();
+        let moved = after.remove(from);
+        after.insert(slot, moved);
+        let mut next = after.iter();
+        let mut ids = self.preferences.favorites(&self.inventory.apps);
+        for item in &mut ids {
+            if before.contains(item)
+                && let Some(id) = next.next()
+            {
+                item.clone_from(id);
+            }
+        }
+        self.preferences.favorites = Some(ids);
+        if !self.preferences.reduced_motion {
+            for (new, id) in after.iter().enumerate() {
+                let old = before.iter().position(|item| item == id).unwrap_or(new);
+                if old != new {
+                    *self.slides.entry(id.clone()).or_default() +=
+                        (old as f32 - new as f32) * HOME_TILE_PITCH;
+                }
+            }
+        }
+        self.dirty = true;
+        true
+    }
+
+    /// Scrolls the row until this favorite is in full view; the tiles glide along.
+    fn reveal_favorite(&mut self, id: &str) {
+        let order = self.favorite_order();
+        let Some(slot) = order.iter().position(|item| item == id) else {
+            return;
+        };
+        let x = HOME_STRIP_LEFT + slot as f32 * HOME_TILE_PITCH - self.home_scroll;
+        let previous = self.home_scroll;
+        if x < HOME_STRIP_LEFT {
+            self.scroll_favorites(x - HOME_STRIP_LEFT);
+        } else if x + HOME_TILE_WIDTH > HOME_STRIP_RIGHT {
+            self.scroll_favorites(x + HOME_TILE_WIDTH - HOME_STRIP_RIGHT);
+        }
+        let shift = self.home_scroll - previous;
+        if shift != 0. && !self.preferences.reduced_motion {
+            for id in order {
+                *self.slides.entry(id).or_default() += shift;
+            }
+        }
+    }
+
+    /// One frame of tiles gliding to their slots.
+    pub fn glide(&mut self, dt: f32) {
+        if self.slides.is_empty() {
+            return;
+        }
+        let keep = (-15. * dt.min(1. / 30.)).exp();
+        self.slides.retain(|_, slide| {
+            *slide *= keep;
+            slide.abs() > 0.4
+        });
+        self.dirty = true;
+    }
+
+    /// The Magic Remote carries the picked-up tile: it takes the slot under the pointer.
+    pub fn carry(&mut self, x: f32, y: f32, controls: &[Control]) -> Vec<Effect> {
+        let Some(id) = self.moving.clone().filter(|_| self.arranging.is_some()) else {
+            return vec![];
+        };
+        let over_row = controls.iter().any(|control| {
+            matches!(control.target, Target::App(_))
+                && (control.rect.y - 40. ..control.rect.y + control.rect.h + 40.).contains(&y)
+        });
+        if !over_row {
+            return vec![];
+        }
+        self.pointer = true;
+        let slot = (x - HOME_STRIP_LEFT + self.home_scroll).max(0.) / HOME_TILE_PITCH;
+        if self.place_favorite(&id, slot as usize) {
+            vec![Effect::Save]
+        } else {
+            vec![]
+        }
+    }
+
+    fn arrange_direction(&mut self, direction: Direction) -> Vec<Effect> {
+        let order = self.favorite_order();
+        let last = order.len().saturating_sub(1);
+        let step = |index: usize| match direction {
+            Direction::Left => index.saturating_sub(1),
+            Direction::Right => (index + 1).min(last),
+            Direction::Up => 0,
+            Direction::Down => last,
+        };
+        if let Some(id) = self.moving.clone() {
+            let Some(index) = order.iter().position(|item| item == &id) else {
+                return vec![];
+            };
+            let moved = self.place_favorite(&id, step(index));
+            self.reveal_favorite(&id);
+            return if moved { vec![Effect::Save] } else { vec![] };
+        }
+        let index = match &self.focus {
+            Target::App(id) => order.iter().position(|item| item == id),
+            _ => None,
+        };
+        let next = match (index, direction) {
+            (Some(_), Direction::Down) => {
+                self.focus = Target::ArrangeDone;
+                return vec![];
+            }
+            (Some(_), Direction::Up) | (None, Direction::Down) => return vec![],
+            (Some(index), _) => order.get(step(index)).cloned(),
+            (None, _) => match self.first_content() {
+                Target::App(id) => Some(id),
+                _ => None,
+            },
+        };
+        if let Some(id) = next {
+            self.reveal_favorite(&id);
+            self.focus = Target::App(id);
+        }
+        vec![]
     }
 
     pub fn scroll_favorites(&mut self, delta: f32) {
@@ -771,6 +979,11 @@ impl State {
     pub fn reconcile_focus(&mut self) {
         if self.page == Page::Home {
             self.scroll_favorites(0.);
+        }
+        if let Some(id) = &self.moving
+            && !self.favorite_order().contains(id)
+        {
+            self.moving = None;
         }
         if let Target::App(id) = &self.focus
             && !self.apps().iter().any(|app| &app.id == id)
@@ -1111,6 +1324,9 @@ impl State {
             Some(Overlay::WallpaperUpload | Overlay::TileEditor)
         ) {
             return vec![];
+        }
+        if self.arranging.is_some() {
+            return self.arrange_direction(direction);
         }
         if let Some(id) = self.moving.clone() {
             let mut ids = self.preferences.favorites(&self.inventory.apps);
@@ -1650,7 +1866,7 @@ impl State {
     }
 
     pub fn options(&mut self) {
-        if self.overlay.is_some() || self.moving.is_some() {
+        if self.overlay.is_some() || self.rearranging() {
             return;
         }
         if let Target::Background(index) = self.focus {
@@ -2018,6 +2234,17 @@ impl State {
                 Target::RecentRetry => self.recent_request(Command::List),
                 _ => vec![],
             };
+        }
+        if self.arranging.is_some() {
+            match self.focus.clone() {
+                Target::ArrangeDone => self.finish_arranging(),
+                Target::App(id) => {
+                    self.moving = self.moving.is_none().then_some(id);
+                    self.dirty = true;
+                }
+                _ => {}
+            }
+            return vec![];
         }
         if self.moving.take().is_some() {
             // Order was saved at every move. A fresh OK release finishes the
@@ -2515,6 +2742,11 @@ impl State {
                     vec![]
                 };
             }
+            Target::ArrangeFavorites => {
+                if let Some(Overlay::Options { id, .. }) = self.overlay.clone() {
+                    self.arrange(id);
+                }
+            }
             Target::CancelDelete => return self.back(),
             Target::ConfirmDelete => {
                 if let Some(Overlay::BackgroundDelete { id, .. }) = self.overlay.clone() {
@@ -2565,6 +2797,10 @@ impl State {
     pub fn back(&mut self) -> Vec<Effect> {
         self.pointer = false;
         self.dirty = true;
+        if self.arranging.is_some() {
+            self.finish_arranging();
+            return vec![];
+        }
         if self.moving.take().is_some() {
             return vec![];
         }

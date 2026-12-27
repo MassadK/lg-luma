@@ -1081,11 +1081,10 @@ fn a_notice_does_not_escape_modal_focus_and_closing_restores_the_app() {
     state.notify("Saved");
     state.focus = Target::App("netflix".into());
     state.options();
-    assert!(
-        controls(&state)
-            .iter()
-            .all(|c| matches!(c.target, Target::OpenApp | Target::Option(_)))
-    );
+    assert!(controls(&state).iter().all(|c| matches!(
+        c.target,
+        Target::OpenApp | Target::ArrangeFavorites | Target::Option(_)
+    )));
     state.focus = Target::Option(1);
     state.direction(Direction::Down, &controls(&state));
     assert_eq!(state.focus, Target::Option(2));
@@ -1108,12 +1107,10 @@ fn delete_confirmation_defaults_to_cancel_and_back_restores_side_popup() {
     state.options();
     let popup_scene = scene(&state);
     let popup = popup_scene.modal.unwrap();
-    assert!(
-        popup_scene
-            .controls
-            .iter()
-            .all(|control| matches!(control.target, Target::OpenApp | Target::Option(_)))
-    );
+    assert!(popup_scene.controls.iter().all(|control| matches!(
+        control.target,
+        Target::OpenApp | Target::ArrangeFavorites | Target::Option(_)
+    )));
     assert!(!popup_scene.draw[parent_draw_count..].iter().any(|draw| matches!(draw,
         crate::renderer::Draw::Text(value, rect, ..) if popup.contains(rect.x, rect.y)
             && ["Netflix", "Streaming", "Select", "Close", "OK", "Back"].contains(&value.as_str()))));
@@ -1129,12 +1126,8 @@ fn delete_confirmation_defaults_to_cancel_and_back_restores_side_popup() {
             _ => None,
         })
         .collect();
-    assert_eq!(action_icons.len(), 4);
-    assert!(
-        action_icons
-            .iter()
-            .all(|rect| rect.x > popup.x + popup.w - 80.)
-    );
+    assert_eq!(action_icons.len(), 5);
+    assert!(action_icons.iter().all(|rect| rect.x < popup.x + 80.));
     assert!(popup.x >= card.x + card.w || popup.x + popup.w <= card.x);
     state.focus = Target::Option(2);
     let focused_scene = scene(&state);
@@ -2815,7 +2808,7 @@ fn tv_settings_button_is_centered_alongside_navigation() {
         .find(|control| control.target == Target::TvSettings)
         .unwrap();
     assert!((button.rect.y + button.rect.h / 2. - (42.5 + 68.6 / 2.)).abs() < 0.01);
-    assert_eq!(button.rect.h, 60.);
+    assert_eq!(button.rect.h, 68.6);
     assert_eq!(button.rect.w, button.rect.h);
     assert_eq!(button.rect.x + button.rect.w, 1836.);
     let (x, y) = button.rect.center();
@@ -3374,4 +3367,98 @@ fn pointer_near_the_favorites_row_edges_glides_it_and_stops_at_the_ends() {
     state.pointer = false;
     state.pointer_at = Some((1915., y));
     assert!(!state.edge_scroll(&controls(&state), 0.1));
+}
+
+#[test]
+fn arranging_from_apps_reaches_the_far_left_and_returns_to_apps() {
+    let mut state = ready();
+    state.open(1);
+    let order = state.favorite_order();
+    let last = order.last().cloned().expect("favorites");
+    state.focus = Target::App(last.clone());
+    state.options();
+    assert!(
+        controls(&state)
+            .iter()
+            .any(|c| c.target == Target::ArrangeFavorites)
+    );
+    state.focus = Target::ArrangeFavorites;
+    state.activate();
+    assert_eq!(state.page, Page::Home);
+    assert_eq!(state.moving.as_ref(), Some(&last));
+    // Only the row and Done respond; the last visible slot is revealed.
+    assert!(
+        controls(&state)
+            .iter()
+            .all(|c| matches!(c.target, Target::App(_) | Target::ArrangeDone))
+    );
+    assert_eq!(
+        state.direction(Direction::Up, &controls(&state)),
+        vec![Effect::Save]
+    );
+    assert_eq!(state.favorite_order()[0], last);
+    assert_eq!(state.favorite_order()[1..], order[..order.len() - 1]);
+    assert_eq!(state.home_scroll, 0.);
+    // Place it, pick up its neighbour, send that to the far right.
+    state.activate();
+    assert!(state.moving.is_none() && state.arranging.is_some());
+    state.direction(Direction::Right, &controls(&state));
+    state.activate();
+    assert_eq!(state.moving.as_ref(), Some(&order[0]));
+    state.direction(Direction::Down, &controls(&state));
+    assert_eq!(state.favorite_order().last(), Some(&order[0]));
+    state.activate();
+    state.direction(Direction::Down, &controls(&state));
+    assert_eq!(state.focus, Target::ArrangeDone);
+    state.activate();
+    assert!(!state.rearranging());
+    assert_eq!(state.page, Page::Apps);
+    assert!(matches!(state.focus, Target::App(_)));
+}
+
+#[test]
+fn arranging_keeps_hidden_favorites_in_place_and_needs_two_visible_ones() {
+    let mut state = ready();
+    let order = state.favorite_order();
+    state.preferences.favorites = Some(order.clone());
+    state.preferences.hidden = vec![order[1].clone()];
+    state.arrange(order[2].clone());
+    state.direction(Direction::Left, &controls(&state));
+    let ids = state.preferences.favorites(&state.inventory.apps);
+    assert_eq!(
+        ids[..3],
+        [order[2].clone(), order[1].clone(), order[0].clone()]
+    );
+    state.back();
+    assert!(!state.rearranging());
+    state.preferences.favorites = Some(order[..2].to_vec());
+    assert!(!state.can_arrange(&order[0]));
+    assert!(!state.can_arrange(&order[1]));
+}
+
+#[test]
+fn the_pointer_carries_a_picked_up_favorite_to_the_slot_beneath_it() {
+    let mut state = ready();
+    let order = state.favorite_order();
+    state.arrange(order[0].clone());
+    let row = controls(&state);
+    let tile = |id: &String| {
+        row.iter()
+            .find(|c| c.target == Target::App(id.clone()))
+            .expect("tile")
+            .rect
+            .center()
+    };
+    let (x, y) = tile(&order[3]);
+    assert!(state.carry(x, y + 400., &row).is_empty());
+    assert_eq!(state.carry(x, y, &row), vec![Effect::Save]);
+    assert_eq!(state.favorite_order()[3], order[0]);
+    // A still pointer does not keep shuffling the row.
+    assert!(state.carry(x + 3., y, &controls(&state)).is_empty());
+    // Tiles glide to their slots, then rest.
+    assert!(!state.slides.is_empty());
+    for _ in 0..90 {
+        state.glide(1. / 60.);
+    }
+    assert!(state.slides.is_empty());
 }

@@ -114,7 +114,7 @@ void main() {
         // A faint sheen over the top half of the body.
         float y = v_shape.y / (2.0 * half_size.y) + 0.5;
         float sheen = 0.05 * (1.0 - smoothstep(0.0, 0.55, y)) * u_glass.y;
-        vec3 body = clamp(bg * (1.0 - 0.55 * dark_edge) + vec3(spec + sheen) + prism, 0.0, 1.0);
+        vec3 body = clamp(bg * (1.0 - (0.2 + 0.35 * min(u_glass.y, 1.0)) * dark_edge) + vec3(spec + sheen) + prism, 0.0, 1.0);
         float rim_alpha = clamp(spec * 1.1 + dot(prism, vec3(0.33)), 0.0, 1.0);
         vec4 glass = mix(vec4(1.0, 1.0, 1.0, rim_alpha), vec4(body, 1.0), u_glass.x);
         gl_FragColor = vec4(glass.rgb, glass.a * alpha * u_glass.z * edge_coverage());

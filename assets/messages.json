@@ -3883,5 +3883,50 @@
     "vi": "Độ mờ",
     "nl": "Matheid",
     "sv": "Frost"
+  },
+  "arrangeFavorites": {
+    "zh-tw": "排列我的最愛",
+    "en": "Arrange favorites",
+    "de": "Favoriten anordnen",
+    "es": "Ordenar favoritos",
+    "zh": "排列收藏",
+    "pt": "Organizar favoritos",
+    "it": "Ordina preferiti",
+    "ru": "Упорядочить избранное",
+    "pl": "Ułóż ulubione",
+    "fr": "Organiser les favoris",
+    "vi": "Sắp xếp mục yêu thích",
+    "nl": "Favorieten ordenen",
+    "sv": "Ordna favoriter"
+  },
+  "arrangeCarrying": {
+    "zh-tw": "左/右：移動   ·   上：移到最左   ·   下：移到最右   ·   OK：放下",
+    "en": "Left or Right: move   ·   Up: far left   ·   Down: far right   ·   OK: place",
+    "de": "Links/Rechts: bewegen   ·   Oben: ganz links   ·   Unten: ganz rechts   ·   OK: ablegen",
+    "es": "Izquierda/Derecha: mover   ·   Arriba: al principio   ·   Abajo: al final   ·   OK: colocar",
+    "zh": "左/右：移动   ·   上：移到最左   ·   下：移到最右   ·   OK：放下",
+    "pt": "Esquerda/Direita: mover   ·   Cima: início   ·   Baixo: fim   ·   OK: soltar",
+    "it": "Sinistra/Destra: sposta   ·   Su: inizio   ·   Giù: fine   ·   OK: posiziona",
+    "ru": "Влево/Вправо: сдвинуть   ·   Вверх: в начало   ·   Вниз: в конец   ·   OK: поставить",
+    "pl": "Lewo/Prawo: przesuń   ·   Góra: początek   ·   Dół: koniec   ·   OK: upuść",
+    "fr": "Gauche/Droite : déplacer   ·   Haut : au début   ·   Bas : à la fin   ·   OK : poser",
+    "vi": "Trái/Phải: di chuyển   ·   Lên: về đầu   ·   Xuống: về cuối   ·   OK: đặt",
+    "nl": "Links/Rechts: verplaatsen   ·   Omhoog: vooraan   ·   Omlaag: achteraan   ·   OK: neerzetten",
+    "sv": "Vänster/Höger: flytta   ·   Upp: först   ·   Ned: sist   ·   OK: placera"
+  },
+  "arrangeChoosing": {
+    "zh-tw": "按 OK 選擇其他應用程式，或按下鍵完成",
+    "en": "Pick another app with OK, or press Down for Done",
+    "de": "Mit OK eine weitere App aufnehmen oder Unten für Fertig",
+    "es": "Elige otra app con OK o pulsa Abajo para terminar",
+    "zh": "按 OK 选择其他应用，或按下键完成",
+    "pt": "Escolha outra app com OK ou prima Baixo para terminar",
+    "it": "Scegli un’altra app con OK o premi Giù per finire",
+    "ru": "Выберите другое приложение кнопкой OK или нажмите Вниз, чтобы закончить",
+    "pl": "Wybierz kolejną aplikację przyciskiem OK lub naciśnij Dół, aby zakończyć",
+    "fr": "Choisissez une autre app avec OK, ou Bas pour terminer",
+    "vi": "Nhấn OK để chọn ứng dụng khác, hoặc nhấn Xuống để hoàn tất",
+    "nl": "Kies nog een app met OK of druk op Omlaag voor Gereed",
+    "sv": "Välj en annan app med OK eller tryck Ned för Klar"
   }
 }

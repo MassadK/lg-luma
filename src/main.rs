@@ -256,7 +256,7 @@ impl BackButton {
         if !self.down(key, now) {
             return vec![];
         }
-        if state.overlay.is_some() || state.moving.is_some() {
+        if state.overlay.is_some() || state.rearranging() {
             // Dismiss once and consume the whole physical press, including any
             // subsequent native Exit notification and the final Back release.
             self.consume();
@@ -463,7 +463,7 @@ fn input_refresh_active(state: &State, webos: bool, focused: bool, visible: bool
         && visible
         && !state.loading
         && state.overlay.is_none()
-        && state.moving.is_none()
+        && !state.rearranging()
         && state.pressed.is_none()
         && state.recents.visibility == 0.
         && (state.page == state::Page::Home
@@ -1085,7 +1085,7 @@ fn run() -> Result<(), String> {
         if focused
             && visible
             && state.overlay.is_none()
-            && state.moving.is_none()
+            && !state.rearranging()
             && state.deleting_wallpaper.is_none()
             && !state.animating()
             && (startup_cycle
@@ -1486,6 +1486,14 @@ fn run() -> Result<(), String> {
                     }
                 }
                 Event::MouseMotion { x, y, .. }
+                    if state.moving.is_some() && state.arranging.is_some() =>
+                {
+                    state.pointer_at = pointer_position(&window, x, y);
+                    if let Some((x, y)) = state.pointer_at {
+                        pending = state.carry(x, y, &scene.controls);
+                    }
+                }
+                Event::MouseMotion { x, y, .. }
                     if state.moving.is_none()
                         && !matches!(state.overlay, Some(Overlay::SystemKeyboard)) =>
                 {
@@ -1526,6 +1534,15 @@ fn run() -> Result<(), String> {
                         }
                     } else if mouse_btn == MouseButton::Left {
                         press = None;
+                        if state.arranging.is_some() && state.moving.is_some() {
+                            // A click anywhere places the carried tile.
+                            if hit(&scene.controls, &window, x, y, &state)
+                                == Some(Target::ArrangeDone)
+                            {
+                                state.focus = Target::ArrangeDone;
+                            }
+                            pending = state.activate();
+                        }
                     }
                 }
                 Event::MouseButtonUp {
@@ -1539,6 +1556,15 @@ fn run() -> Result<(), String> {
                             && !held.held
                             && hit(&scene.controls, &window, x, y, &state).as_ref()
                                 == Some(&held.target) =>
+                    {
+                        pending = state.activate()
+                    }
+                    // Held to pick up, dragged along, released to place.
+                    Some(held)
+                        if held.pointer
+                            && held.held
+                            && state.arranging.is_some()
+                            && state.moving.is_some() =>
                     {
                         pending = state.activate()
                     }
@@ -1768,8 +1794,24 @@ fn run() -> Result<(), String> {
             state.nav_velocity = pill_velocity;
             state.dirty = true;
         }
+        state.glide(dt);
         state.edge_scrolling = state.edge_scroll(&scene.controls, dt);
         if state.edge_scrolling
+            && state.moving.is_some()
+            && let Some((x, y)) = state.pointer_at
+        {
+            let pending = state.carry(x, y, &scene.controls);
+            running &= effects(
+                pending,
+                &mut state,
+                &platform,
+                &preferences_path,
+                &weather_service,
+                &wallpaper_service,
+                &webhook_service,
+                &updates,
+            );
+        } else if state.edge_scrolling
             && let Some((x, y)) = state.pointer_at
             && let Some(target) = state.hit_test(&scene.controls, x, y)
         {
@@ -1946,6 +1988,7 @@ fn run() -> Result<(), String> {
             || pill_width != target_width
             || state.nav_lens > 0.
             || state.edge_scrolling
+            || !state.slides.is_empty()
             || state.animating()
             || options.profile_frames.is_some()
         {

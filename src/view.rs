@@ -510,6 +510,8 @@ enum Material {
     Selected,
     Focus,
     Panel,
+    /// The top bar: smoked, so it settles below a bright sky and lifts off a dark one.
+    Bar,
     /// A menu over a still page: clear enough to show the tiles beneath it, blurred and bent.
     Menu,
     /// The lit rim alone, over opaque artwork such as app cards, at this strength.
@@ -533,6 +535,7 @@ impl Material {
                 let grey = mix(0.12, 0.24);
                 ([grey, grey, grey + 0.02, mix(0.55, 0.78)], 1., 1.)
             }
+            Self::Bar => ([0.15, 0.155, 0.175, mix(0.34, 0.60)], 1., 0.22),
             Self::Menu => {
                 let grey = mix(0.09, 0.17);
                 ([grey, grey, grey + 0.015, mix(0.34, 0.62)], 1., 1.35)
@@ -683,7 +686,14 @@ pub fn scene_with_pill(
     }
     out.draw.push(Draw::EdgeFade(None));
     out.draw.push(Draw::Clip(None));
+    let header_start = out.draw.len();
     header(&mut out, state, assets, now, pill_x, pill_width);
+    if state.arranging.is_some() {
+        // Only the row and Done respond until the arranging ends.
+        out.fade(header_start, 0.22, 1.);
+        out.controls
+            .retain(|control| matches!(control.target, Target::App(_) | Target::ArrangeDone));
+    }
     if let Some(
         overlay @ (Overlay::Options { .. }
         | Overlay::Delete { .. }
@@ -829,18 +839,10 @@ fn header(
         out.shape(nav, 48., c(0x171c20, 0.72));
         out.border(nav, 48., 1., c(0xffffff, 0.07));
     } else {
-        out.shadow(nav, 48., 24., 6., 0.10);
+        out.shadow(nav, 48., 34., 10., 0.20);
         // iOS 27 segment tracks are flat glass with only the darkened edge: no light rim, so
         // the band of track around the selected segment reads clearly.
-        let track = Material::Regular.glass(out.frost);
-        out.draw.push(Draw::Glass(
-            nav,
-            48.,
-            Glass {
-                shine: 0.12,
-                ..track
-            },
-        ));
+        out.glass(nav, 48., Material::Bar);
     }
     let pill = Rect::new(pill_x, 52.3, pill_width, 49.);
     if !out.classic {
@@ -889,7 +891,7 @@ fn header(
         );
         out.control(Target::Nav(index), rect, false);
     }
-    let button_size = 60.;
+    let button_size = if out.classic { 60. } else { nav.h };
     let rect = Rect::new(
         1836. - button_size,
         nav.y + (nav.h - button_size) / 2.,
@@ -897,7 +899,12 @@ fn header(
         button_size,
     );
     let focused = state.focus == Target::TvSettings;
-    out.pill(rect, focused, false);
+    if out.classic || focused {
+        out.pill(rect, focused, false);
+    } else {
+        out.shadow(rect, rect.h / 2., 34., 10., 0.20);
+        out.glass(rect, rect.h / 2., Material::Bar);
+    }
     out.icon(
         assets,
         "settings",
@@ -937,7 +944,7 @@ fn glass_tabs(out: &mut Scene, state: &State, layout: &Navigation, segment: Rect
             language.t(key),
             label(index),
             text(20.8, 550, -0.02),
-            c(0xffffff, 0.55),
+            c(0xffffff, 0.70),
             true,
         );
     }
@@ -1050,7 +1057,7 @@ fn tile(
     state: &State,
     assets: &Assets,
     app: &App,
-    rect: Rect,
+    mut rect: Rect,
     names: bool,
     pinned: bool,
 ) {
@@ -1066,6 +1073,8 @@ fn tile(
         true,
     );
     let viewport = if state.page == Page::Home {
+        // Hit regions stay on the settled slot; only the picture glides.
+        rect.x += state.slides.get(&app.id).copied().unwrap_or(0.);
         state.favorites_viewport()
     } else {
         state.content_viewport()
@@ -1084,6 +1093,13 @@ fn tile(
     }
     let start = out.draw.len();
     let focused = state.focus == Target::App(app.id.clone());
+    let carried = state.arranging.is_some() && state.moving.as_ref() == Some(&app.id);
+    if carried {
+        // Picked up: larger, and raised off the row.
+        let grown = rect.inset(-9.);
+        rect = Rect::new(grown.x, grown.y - 10., grown.w, grown.h);
+        out.shadow(rect, 19.2, 60., 30., 0.45);
+    }
     out.shadow(
         rect,
         19.2,
@@ -1154,9 +1170,60 @@ fn tile(
             true,
         );
     }
-    if state.moving.is_some() && state.moving.as_ref() != Some(&app.id) {
+    if state.moving.is_some() && state.arranging.is_none() && state.moving.as_ref() != Some(&app.id)
+    {
         out.fade(start, 0.48, 1.);
     }
+}
+
+/// Below the row while arranging: where the picked-up app is, what the keys do, and Done.
+fn arrange_bar(out: &mut Scene, state: &State, assets: &Assets, y: f32) {
+    let language = state.preferences.language;
+    let bar = Rect::new(84., y, 1664., 84.);
+    out.shadow(bar, 42., 24., 6., 0.10);
+    if out.classic {
+        out.shape(bar, 42., c(0x171c20, 0.72));
+        out.border(bar, 42., 1., c(0xffffff, 0.07));
+    } else {
+        out.glass(bar, 42., Material::Regular);
+    }
+    let order = state.favorite_order();
+    let carried = state
+        .moving
+        .as_ref()
+        .and_then(|id| order.iter().position(|item| item == id));
+    let line = |x: f32, w: f32| Rect::new(x, y + 29.5, w, 25.);
+    let mut x = bar.x + 36.;
+    if let Some(slot) = carried {
+        let place = format!("{} / {}", slot + 1, order.len());
+        let style = text(20.8, 600, -0.02);
+        out.text(&place, line(x, 120.), style, WHITE, false);
+        x += assets.width(&place, style).max(62.) + 28.;
+    }
+    let done = Rect::new(bar.x + bar.w - 172., y + 10., 162., 64.);
+    let hint = language.t(if carried.is_some() {
+        "arrangeCarrying"
+    } else {
+        "arrangeChoosing"
+    });
+    let style = assets.fit_text(hint, text(20.8, 550, -0.02), done.x - 24. - x);
+    out.text(
+        hint,
+        line(x, done.x - 24. - x),
+        style,
+        c(0xffffff, 0.78),
+        false,
+    );
+    let focused = state.focus == Target::ArrangeDone;
+    out.pill(done, focused, false);
+    out.text(
+        language.t("done"),
+        line(done.x, done.w),
+        text(20.8, 600, -0.02),
+        if focused { c(0x242424, 1.) } else { WHITE },
+        true,
+    );
+    out.control(Target::ArrangeDone, done, false);
 }
 
 fn favorite_badge(out: &mut Scene, assets: &Assets, card: Rect, color: Color) {
@@ -1361,6 +1428,7 @@ fn brand_mark(out: &mut Scene, assets: &Assets, app: &App, rect: Rect, language:
 }
 
 fn home(out: &mut Scene, state: &State, assets: &Assets, now: OffsetDateTime) {
+    let home_start = out.draw.len();
     let language = state.preferences.language;
     let s = state.scroll;
     let summary = state
@@ -1412,14 +1480,21 @@ fn home(out: &mut Scene, state: &State, assets: &Assets, now: OffsetDateTime) {
             top + date_height + greeting_height,
         );
     }
+    if state.arranging.is_some() {
+        out.fade(home_start, 0.22, 1.);
+    }
     out.text(
-        language.t("favorites"),
+        language.t(if state.arranging.is_some() {
+            "arrangeFavorites"
+        } else {
+            "favorites"
+        }),
         Rect::new(84., 478.5 - s, 1000., 31.),
         text(23.2, 550, -0.035).leading(1.3),
         WHITE,
         false,
     );
-    if state.moving.is_some() {
+    if state.moving.is_some() && state.arranging.is_none() {
         out.text(
             language.t("moveApps"),
             Rect::new(1686., 485. - s, 150., 24.),
@@ -1495,7 +1570,10 @@ fn home(out: &mut Scene, state: &State, assets: &Assets, now: OffsetDateTime) {
         HOME_STRIP_RIGHT,
         HOME_FADE_RIGHT,
     ])));
-    for (index, app) in apps.iter().enumerate() {
+    // The carried tile goes last, over its neighbours.
+    let mut order: Vec<_> = apps.iter().enumerate().collect();
+    order.sort_by_key(|(_, app)| state.moving.as_ref() == Some(&app.id));
+    for (index, app) in order {
         tile(
             out,
             state,
@@ -1514,6 +1592,10 @@ fn home(out: &mut Scene, state: &State, assets: &Assets, now: OffsetDateTime) {
     out.draw.push(Draw::EdgeFadeX(None));
     out.draw.push(Draw::Clip(Some(state.content_viewport())));
     let input_y = 544.8 + grid_height + 41.6 - s;
+    if state.arranging.is_some() {
+        arrange_bar(out, state, assets, input_y + 14.);
+        return;
+    }
     let inputs: Vec<_> = state
         .inventory
         .inputs
@@ -3547,6 +3629,7 @@ fn empty(out: &mut Scene, state: &State, assets: &Assets, content: EmptyState<'_
 
 fn options(out: &mut Scene, state: &State, assets: &Assets, id: &str, anchor: Option<Rect>) {
     let language = state.preferences.language;
+    let arrangeable = state.can_arrange(id);
     let shortcut = matches!(
         &state.overlay,
         Some(Overlay::Options {
@@ -3570,10 +3653,9 @@ fn options(out: &mut Scene, state: &State, assets: &Assets, id: &str, anchor: Op
         176.
     } else if background {
         if deletable { 176. } else { 99.2 }
-    } else if deletable {
-        329.6
     } else {
-        252.8
+        let extra = usize::from(deletable) + usize::from(arrangeable);
+        252.8 + extra as f32 * 76.8
     };
     let card = anchor.unwrap_or(Rect::new(460., 380., 256., 153.6));
     let x = if card.x + card.w + 32. + 520. <= 1836. {
@@ -3633,7 +3715,7 @@ fn options(out: &mut Scene, state: &State, assets: &Assets, id: &str, anchor: Op
         }
         actions
     } else {
-        vec![
+        let mut actions = vec![
             (Target::OpenApp, language.t("open")),
             (
                 Target::Option(0),
@@ -3643,15 +3725,18 @@ fn options(out: &mut Scene, state: &State, assets: &Assets, id: &str, anchor: Op
                     language.t("addFavorite")
                 },
             ),
-            (
-                Target::Option(1),
-                language.t(if hidden { "showApp" } else { "hideApp" }),
-            ),
-            (Target::Option(2), language.t("deleteApp")),
-        ]
-        .into_iter()
-        .take(if deletable { 4 } else { 3 })
-        .collect()
+        ];
+        if arrangeable {
+            actions.push((Target::ArrangeFavorites, language.t("arrangeFavorites")));
+        }
+        actions.push((
+            Target::Option(1),
+            language.t(if hidden { "showApp" } else { "hideApp" }),
+        ));
+        if deletable {
+            actions.push((Target::Option(2), language.t("deleteApp")));
+        }
+        actions
     };
     for (row, (target, label)) in actions.into_iter().enumerate() {
         let rect = Rect::new(
@@ -3686,7 +3771,7 @@ fn options(out: &mut Scene, state: &State, assets: &Assets, id: &str, anchor: Op
                 },
             );
         } else if focused && destructive {
-            out.shape(rect, 24., c(0xd63b35, 0.92));
+            out.shape(rect, 24., c(0xd63b35, 1.));
             out.glass(rect, 24., Material::Rim(1.));
         } else if focused {
             // Concentric with the panel: its 36 radius less the 16 inset, a touch rounder.
@@ -3716,6 +3801,7 @@ fn options(out: &mut Scene, state: &State, assets: &Assets, id: &str, anchor: Op
             match &target {
                 Target::OpenApp | Target::TileTest(_) => "arrow",
                 Target::UseBackground => "check",
+                Target::ArrangeFavorites => "arrange",
                 Target::Option(0) => {
                     if favorite {
                         "heart-filled"
